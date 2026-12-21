@@ -326,11 +326,17 @@ func claudeCanonicalModel(model string) string {
 // per_turn_effort puts per-turn-control-2026-07-01 on every first-party request.
 func isClaudeOpus55Model(model string) bool {
 	model = claudeCanonicalModel(model)
+	if model == "claude-opus-5-6" || strings.HasPrefix(model, "claude-opus-5-6[") {
+		return true // Fork, temporary: Opus 5.6 follows Opus 5.5 until upstream supports it.
+	}
 	return model == "claude-opus-5-5" || strings.HasPrefix(model, "claude-opus-5-5[")
 }
 
 func isClaudeSonnet55Model(model string) bool {
 	model = claudeCanonicalModel(model)
+	if model == "claude-sonnet-5-6" || strings.HasPrefix(model, "claude-sonnet-5-6-") || strings.HasPrefix(model, "claude-sonnet-5-6[") {
+		return true // Fork, temporary: Sonnet 5.6 follows Sonnet 5.5 until upstream supports it.
+	}
 	return model == "claude-sonnet-5-5" || strings.HasPrefix(model, "claude-sonnet-5-5-") || strings.HasPrefix(model, "claude-sonnet-5-5[")
 }
 
