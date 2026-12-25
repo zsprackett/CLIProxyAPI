@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/requestlog/prompt"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
@@ -115,5 +116,31 @@ func TestCapturePromptUnknownFormatAndNilReporter(t *testing.T) {
 	reporter.EnsurePublished(context.Background())
 	if rec := nextCaptured(t); rec.print != nil {
 		t.Fatal("unsupported formats must not produce a print")
+	}
+}
+
+func TestCapturePromptDocSnapshotsTheBody(t *testing.T) {
+	prompt.SetCaptureEnabled(false)
+	defer prompt.SetCaptureEnabled(false)
+	body := `{"model":"m","instructions":"be brief","input":[{"role":"user","content":"hi"}]}`
+	doc := ojson.NewDocString(body)
+	reporter := NewUsageReporter(context.Background(), promptTestProvider, "m", nil)
+	reporter.CapturePromptDoc(doc, "openai-response")
+	if reporter.promptBody != nil {
+		t.Fatal("disabled capture must not serialize the doc")
+	}
+
+	prompt.SetCaptureEnabled(true)
+	reporter.CapturePromptDoc(nil, "openai-response")
+	reporter.CapturePromptDoc(doc, "openai-response")
+	if errSet := doc.Set("instructions", "changed after capture"); errSet != nil {
+		t.Fatal(errSet)
+	}
+	if got := string(reporter.promptBody); got != body {
+		t.Fatalf("captured body = %s, want %s", got, body)
+	}
+	reporter.Publish(context.Background(), usage.Detail{InputTokens: 5})
+	if rec := nextCaptured(t); rec.print == nil || rec.print.Format() != prompt.FormatCodexResponses {
+		t.Fatalf("attempt record must carry a Codex print: %+v", rec.print)
 	}
 }
