@@ -47,6 +47,7 @@ var v8SharedPaths = []configPath{
 	{"oauth.providers.claude.claude-code.main-cache-ttl-1h", "upstream.claude.main-cache-ttl-1h"},
 	{"oauth.providers.claude.disable-claude-cloak-mode", "upstream.claude.disable-claude-cloak-mode"},
 	{"oauth.providers.claude.header-defaults.user-agent", "upstream.claude.header-defaults.user-agent"},
+	{"oauth.providers.claude.header-defaults.min-native-version", "upstream.claude.header-defaults.min-native-version"},
 	{"oauth.providers.claude.header-defaults.package-version", "upstream.claude.header-defaults.package-version"},
 	{"oauth.providers.claude.header-defaults.runtime-version", "upstream.claude.header-defaults.runtime-version"},
 	{"oauth.providers.claude.header-defaults.os", "upstream.claude.header-defaults.os"},

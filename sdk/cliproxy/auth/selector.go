@@ -678,6 +678,9 @@ func claudeSignalsFromEvaluatedQuota(q QuotaState) (bool, map[string]string) {
 	if q.cooldownEvaluated {
 		return false, nil
 	}
+	if hasRejectedClaudeUnifiedSignals(q.Signals) {
+		return true, maps.Clone(q.Signals)
+	}
 	return false, nil
 }
 
