@@ -676,9 +676,6 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			auth.nonQuotaCooldownUntil = existing.nonQuotaCooldownUntil
 			auth.forceCooldownSeeded = existing.forceCooldownSeeded
 		}
-		incoming := auth.QuotaSnapshot
-		auth.QuotaSnapshot = existing.QuotaSnapshot.Clone()
-		auth.QuotaSnapshot.merge(incoming)
 		clearedAuthGrantRetry := false
 		if credChanged || mode == updateModeRefresh {
 			applyPreservedRejectedTokens(existing, auth, mode == updateModeRefresh)
@@ -897,6 +894,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			auth.Quota.Signals = observation.Signals
 		}
 	}
+	cooldownStateChanged = carryQuotaSnapshot(auth, existing) || cooldownStateChanged
 	preserveAuthRecoveryWatermarks(auth, existing)
 	auth.UpdatedAt = now
 	cooldownStateChanged = m.migrateAuthAliasModelStatesLocked(auth, nil, now, false) || cooldownStateChanged

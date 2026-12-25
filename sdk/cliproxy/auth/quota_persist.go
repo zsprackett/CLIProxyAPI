@@ -86,6 +86,19 @@ func withQuotaObservations(auth *Auth, records []CooldownStateRecord) []Cooldown
 	return records
 }
 
+// carryQuotaSnapshot keeps the snapshot of existing on its updated auth, unless
+// the credential now belongs to another account. It reports whether a snapshot
+// was dropped, so the caller saves the state and a restart cannot restore it.
+func carryQuotaSnapshot(auth, existing *Auth) bool {
+	if !sameQuotaObservationAccount(existing, auth) {
+		return existing.QuotaSnapshot.Provider != "" && auth.QuotaSnapshot.Provider == ""
+	}
+	incoming := auth.QuotaSnapshot
+	auth.QuotaSnapshot = existing.QuotaSnapshot.Clone()
+	auth.QuotaSnapshot.merge(incoming)
+	return false
+}
+
 // restoreQuotaObservationLocked merges a saved snapshot into the auth. Per
 // window the newest observation wins, so a live response after startup is
 // kept, whatever the age of the saved windows. A legacy record that still
