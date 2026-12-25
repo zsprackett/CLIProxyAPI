@@ -1943,27 +1943,6 @@ func (v *readyView) pickFirst(predicate func(*scheduledAuth) bool) *scheduledAut
 	return v.pickReady("", predicate)
 }
 
-// pickSoonestResetScheduled returns the matching entry that rankSoonestReset sorts first
-// for model. Entries are expected in ID order so ties resolve deterministically.
-func pickSoonestResetScheduled(entries []*scheduledAuth, model string, predicate func(*scheduledAuth) bool, now time.Time) *scheduledAuth {
-	var picked *scheduledAuth
-	var pickedRank soonestResetRank
-	for _, entry := range entries {
-		if entry == nil || entry.auth == nil {
-			continue
-		}
-		if predicate != nil && !predicate(entry) {
-			continue
-		}
-		rank := rankSoonestReset(entry.auth, model, now)
-		if picked == nil || rank.before(pickedRank) {
-			picked = entry
-			pickedRank = rank
-		}
-	}
-	return picked
-}
-
 // pickRoundRobin returns the next ready entry using flat round-robin traversal.
 func (v *readyView) pickRoundRobin(predicate func(*scheduledAuth) bool) *scheduledAuth {
 	entry := v.pickReady(v.lastPicked, predicate)
