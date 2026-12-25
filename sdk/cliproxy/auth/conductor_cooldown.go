@@ -629,12 +629,7 @@ func (m *Manager) RestoreCooldownStates(ctx context.Context) error {
 			!auth.LastRefreshedAt.Equal(base.lastRefreshedAt)
 	}
 	for _, record := range records {
-		if m.restoreQuotaObservationLocked(record) {
-			if auth := m.auths[strings.TrimSpace(record.AuthID)]; auth != nil {
-				snapshotsByID[auth.ID] = auth.Clone()
-			}
-		}
-		if record.Status == cooldownStateStatusObserved {
+		if m.restoreQuotaRecordLocked(record, snapshotsByID) {
 			continue
 		}
 		if strings.TrimSpace(record.Model) == "" {
@@ -1852,18 +1847,8 @@ func dedupeStrings(values []string) []string {
 	return out
 }
 
-// ResetQuota clears quota/cooldown state for an auth and resumes registry routing.
-func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []string, error) {
-	return m.resetQuota(ctx, authID, nil, nil)
-}
-
-// resetQuota is ResetQuota with an optional guard and keep. The guard runs
-// under m.mu right after the auth is found, so a caller can check state and
-// clear it atomically. A guard that returns false leaves the auth untouched
-// and yields (nil, nil, nil). keep selects model cooldowns that survive the
-// reset: the model keeps its own layer, without any propagated credential
-// quota over it.
-func (m *Manager) resetQuota(ctx context.Context, authID string, guard func(*Auth) bool, keep modelCooldownKeeper) (*Auth, []string, error) {
+// resetQuota clears quota/cooldown state for an auth and resumes registry routing.
+func (m *Manager) resetQuota(ctx context.Context, authID string, scope quotaResetScope) (*Auth, []string, error) {
 	if m == nil {
 		return nil, nil, nil
 	}
@@ -1882,11 +1867,7 @@ func (m *Manager) resetQuota(ctx context.Context, authID string, guard func(*Aut
 	defer releaseMutation()
 	m.mu.Lock()
 	auth, ok := m.auths[authID]
-	if !ok || auth == nil {
-		m.mu.Unlock()
-		return nil, nil, nil
-	}
-	if guard != nil && !guard(auth) {
+	if !ok || auth == nil || !scope.allows(auth) {
 		m.mu.Unlock()
 		return nil, nil, nil
 	}
@@ -1897,24 +1878,9 @@ func (m *Manager) resetQuota(ctx context.Context, authID string, guard func(*Aut
 		cooldownRecordsBefore = m.cooldownStateRecordsForAuthLocked(auth, now)
 	}
 
-	kept := make(map[string]*ModelState)
-	if keep != nil {
-		for modelKey, state := range auth.ModelStates {
-			if own := ownModelCooldownLayer(state); own != nil && keep(auth, modelKey, own) {
-				kept[modelKey] = own.cloneShallow()
-			}
-		}
-	}
-
+	kept := scope.keptModelCooldowns(auth)
 	ResetCredentialQuota(auth, nil, now)
-	if len(kept) > 0 {
-		for modelKey, own := range kept {
-			own.credentialQuotaPropagated = false
-			own.UpdatedAt = now
-			auth.ModelStates[modelKey] = own
-		}
-		updateAggregatedAvailability(auth, now)
-	}
+	kept.putBack(auth, now)
 	if resetSeq := m.currentExecutionSeq(); resetSeq > 0 {
 		if resetSeq > auth.quotaResetSeq {
 			auth.quotaResetSeq = resetSeq
@@ -2529,9 +2495,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		if trackCooldownState {
 			cooldownRecordsAfter := m.cooldownStateRecordsForAuthLocked(auth, now)
 			cooldownStateChanged = !cooldownStateRecordsEqual(cooldownRecordsBefore, cooldownRecordsAfter)
-			if cooldownStateChanged || (effect.quotaObserved && m.observationSaveDueLocked(now)) {
-				cooldownStateChanged = true
-			}
+			cooldownStateChanged = cooldownStateChanged || (effect.quotaObserved && m.observationSaveDueLocked(now))
 		}
 	}
 	m.mu.Unlock()
@@ -2583,15 +2547,16 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 }
 
 type credentialResultEffect struct {
-	stale bool
-	// quotaObserved reports that the response headers changed QuotaSnapshot.
-	quotaObserved               bool
+	stale                       bool
 	recheckRefresh              bool
 	scheduleUnauthorizedRefresh bool
 	terminalAntigravityGrant    bool
 	releasedCredentialQuota     bool
 	appliedVerification         bool
 	credentialScope             bool
+
+	// quotaObserved reports that the response headers changed QuotaSnapshot.
+	quotaObserved bool
 }
 
 func preserveModelStateRecoveryWatermarks(dst, src *ModelState) {

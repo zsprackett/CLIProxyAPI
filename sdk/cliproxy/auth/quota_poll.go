@@ -327,7 +327,7 @@ func (m *Manager) clearCooldownIfPollShowsCapacity(ctx context.Context, target *
 		return hasClearableQuotaCooldown(auth, now, keep) &&
 			cooldownRecordsUnchanged(baseline, m.cooldownStateRecordsForAuthLocked(auth, pollStart))
 	}
-	cleared, _, errReset := m.resetQuota(ctx, target.ID, guard, keep)
+	cleared, _, errReset := m.resetQuota(ctx, target.ID, quotaResetScope{guard: guard, keep: keep})
 	if errReset != nil {
 		log.WithFields(log.Fields{"auth_id": target.ID, "provider": target.Provider}).Warnf("quota poll cooldown clear failed: %v", errReset)
 		return

@@ -181,3 +181,28 @@ func legacyQuotaObservation(kind ProviderKind, record CooldownStateRecord) (Quot
 		return QuotaObservation{}, false
 	}
 }
+
+// quotaObservationState is the quota snapshot bookkeeping embedded in Manager.
+type quotaObservationState struct {
+	// observationPersistedAt throttles saving passive quota observations; guarded by Manager.mu.
+	observationPersistedAt time.Time
+	// observationSavePending is true while a trailing save of a throttled observation is
+	// scheduled; guarded by Manager.mu.
+	observationSavePending bool
+	// afterFunc schedules the trailing observation save; tests replace it.
+	afterFunc func(time.Duration, func())
+	// quotaPoll is the poll bookkeeping shared by the background loop and PollQuotaNow.
+	quotaPoll quotaPollState
+}
+
+// restoreQuotaRecordLocked restores the quota snapshot of a saved record and
+// refreshes the auth in snapshotsByID when it changed. It reports whether the
+// record carries only an observation, so there is no cooldown to restore.
+func (m *Manager) restoreQuotaRecordLocked(record CooldownStateRecord, snapshotsByID map[string]*Auth) bool {
+	if m.restoreQuotaObservationLocked(record) {
+		if auth := m.auths[strings.TrimSpace(record.AuthID)]; auth != nil {
+			snapshotsByID[auth.ID] = auth.Clone()
+		}
+	}
+	return record.Status == cooldownStateStatusObserved
+}

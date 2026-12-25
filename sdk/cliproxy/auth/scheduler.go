@@ -663,25 +663,7 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 	}
 
 	if strategy == schedulerStrategySoonestReset {
-		entries := make([]*scheduledAuth, 0)
-		for _, shard := range candidateShards {
-			if shard == nil {
-				continue
-			}
-			if bucket := shard.readyByPriority[bestPriority]; bucket != nil {
-				entries = append(entries, bucket.all.flat...)
-			}
-		}
-		sort.Slice(entries, func(i, j int) bool {
-			if entries[i] == nil || entries[i].auth == nil {
-				return false
-			}
-			if entries[j] == nil || entries[j].auth == nil {
-				return true
-			}
-			return entries[i].auth.ID < entries[j].auth.ID
-		})
-		picked := pickSoonestResetScheduled(entries, modelKey, predicate, now)
+		picked := pickSoonestResetAcrossShards(candidateShards, bestPriority, modelKey, predicate, now)
 		if picked != nil && picked.meta != nil {
 			return picked.auth, picked.meta.providerKey, nil
 		}

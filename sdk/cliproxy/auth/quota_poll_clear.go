@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"time"
 )
 
@@ -105,4 +106,54 @@ func quotaCooldownActive(quota QuotaState, now time.Time) bool {
 	return quota.Exceeded &&
 		(quota.Reason == "credential_quota" || quota.Reason == "quota") &&
 		quota.NextRecoverAt.After(now)
+}
+
+// ResetQuota clears quota/cooldown state for an auth and resumes registry routing.
+func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []string, error) {
+	return m.resetQuota(ctx, authID, quotaResetScope{})
+}
+
+// quotaResetScope narrows a quota reset. The zero value resets everything.
+type quotaResetScope struct {
+	// guard runs under m.mu right after the auth is found, so a caller can check
+	// state and clear it atomically. When it returns false, the reset leaves the
+	// auth untouched and yields (nil, nil, nil).
+	guard func(*Auth) bool
+	// keep selects the model cooldowns that survive the reset.
+	keep modelCooldownKeeper
+}
+
+func (s quotaResetScope) allows(auth *Auth) bool {
+	return s.guard == nil || s.guard(auth)
+}
+
+// keptModelCooldowns copies the model cooldowns that survive the reset. A model
+// keeps its own layer, without any propagated credential quota over it.
+func (s quotaResetScope) keptModelCooldowns(auth *Auth) keptModelCooldowns {
+	if s.keep == nil {
+		return nil
+	}
+	kept := make(keptModelCooldowns)
+	for modelKey, state := range auth.ModelStates {
+		if own := ownModelCooldownLayer(state); own != nil && s.keep(auth, modelKey, own) {
+			kept[modelKey] = own.cloneShallow()
+		}
+	}
+	return kept
+}
+
+// keptModelCooldowns maps a model to the cooldown layer that survives a reset.
+type keptModelCooldowns map[string]*ModelState
+
+// putBack restores the kept cooldowns after the credential was reset.
+func (k keptModelCooldowns) putBack(auth *Auth, now time.Time) {
+	if len(k) == 0 {
+		return
+	}
+	for modelKey, own := range k {
+		own.credentialQuotaPropagated = false
+		own.UpdatedAt = now
+		auth.ModelStates[modelKey] = own
+	}
+	updateAggregatedAvailability(auth, now)
 }
