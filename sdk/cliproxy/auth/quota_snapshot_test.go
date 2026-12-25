@@ -740,3 +740,111 @@ func TestQuotaSnapshotMergeSectionFailedKeepsNewestValue(t *testing.T) {
 		})
 	}
 }
+
+// A record without a saved snapshot is rebuilt from its raw quota signals. The
+// result is Source headers or refresh without sections, so the first poll
+// overrides it.
+func TestLegacyQuotaSignalsRestorePerProvider(t *testing.T) {
+	observedAt := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	resetAt := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)
+	type wantWindow struct {
+		id     WindowID
+		used   float64
+		source Source
+	}
+	cases := []struct {
+		name     string
+		provider string
+		signals  map[string]string
+		want     []wantWindow
+	}{
+		{
+			name:     "codex",
+			provider: "codex",
+			signals: map[string]string{
+				"X-Codex-Primary-Used-Percent":     "12",
+				"X-Codex-Primary-Window-Minutes":   "300",
+				"X-Codex-Primary-Reset-At":         "2026-12-05T00:00:00Z",
+				"X-Codex-Secondary-Used-Percent":   "48.5",
+				"X-Codex-Secondary-Window-Minutes": "10080",
+				"X-Codex-Secondary-Reset-At":       "2026-12-05T00:00:00Z",
+			},
+			want: []wantWindow{{"primary", 12, SourceHeaders}, {"secondary", 48.5, SourceHeaders}},
+		},
+		{
+			name:     "xai",
+			provider: "xai",
+			signals: map[string]string{
+				"X-Xai-Billing-Used-Percent": "30",
+				"X-Xai-Billing-Reset-At":     "2026-12-05T00:00:00Z",
+			},
+			want: []wantWindow{{"weekly", 30, SourceHeaders}},
+		},
+		{
+			name:     "devin",
+			provider: "devin",
+			signals: map[string]string{
+				"daily_quota_remaining_percent":  "80%",
+				"daily_quota_reset_at":           "2026-12-05T00:00:00Z",
+				"weekly_quota_remaining_percent": "25",
+				"weekly_quota_reset_at":          "2026-12-05T00:00:00Z",
+			},
+			want: []wantWindow{{"daily", 20, SourceRefresh}, {"weekly", 75, SourceRefresh}},
+		},
+		{
+			name:     "devin weekly only",
+			provider: "devin",
+			signals: map[string]string{
+				"weekly_quota_remaining_percent": "25",
+				"weekly_quota_reset_at":          "2026-12-05T00:00:00Z",
+			},
+			want: []wantWindow{{"weekly", 75, SourceRefresh}},
+		},
+		{name: "xai without billing data", provider: "xai", signals: map[string]string{"X-Other": "1"}},
+		{name: "devin without quota data", provider: "devin", signals: map[string]string{"plan": "Pro"}},
+		{name: "no signals", provider: "codex"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := NewFileCooldownStateStore(t.TempDir())
+			if err := store.Save(ctx, []CooldownStateRecord{{
+				Provider:  tc.provider,
+				AuthID:    "legacy.json",
+				Status:    "observed",
+				Quota:     QuotaState{Signals: tc.signals, ObservedAt: observedAt},
+				UpdatedAt: observedAt,
+			}}); err != nil {
+				t.Fatalf("save: %v", err)
+			}
+			m := NewManager(nil, nil, nil)
+			m.SetCooldownStateStore(store)
+			if _, err := m.Register(ctx, &Auth{ID: "legacy.json", Provider: tc.provider, Status: StatusActive}); err != nil {
+				t.Fatalf("register: %v", err)
+			}
+			if err := m.RestoreCooldownStates(ctx); err != nil {
+				t.Fatalf("restore: %v", err)
+			}
+			auth, _ := m.GetByID("legacy.json")
+			if auth.Unavailable {
+				t.Fatal("an observed record must not block the credential")
+			}
+			snapshot := auth.QuotaSnapshot
+			if len(snapshot.Windows) != len(tc.want) {
+				t.Fatalf("windows = %+v, want %+v", snapshot.Windows, tc.want)
+			}
+			for _, want := range tc.want {
+				w, ok := snapshotWindow(snapshot, want.id, "")
+				if !ok {
+					t.Fatalf("window %q missing: %+v", want.id, snapshot.Windows)
+				}
+				if used, known := w.Used.Get(); !known || used != want.used {
+					t.Errorf("%s used = %v (known %v), want %v", want.id, used, known, want.used)
+				}
+				if w.Source != want.source || !w.ObservedAt.Equal(observedAt) || !w.ResetAt.Equal(resetAt) {
+					t.Errorf("%s = %+v, want source %q observed %v reset %v", want.id, w, want.source, observedAt, resetAt)
+				}
+			}
+		})
+	}
+}

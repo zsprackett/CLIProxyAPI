@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -15,7 +14,6 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/regexp"
-	log "github.com/sirupsen/logrus"
 )
 
 // CooldownStateRecord is a persisted runtime cooldown snapshot for one auth/model pair.
@@ -119,85 +117,6 @@ type CooldownStateRecord struct {
 	// for IndependentState beneath a credential_quota wrap.
 	IndependentNonAuthNonCapacityCooldownUntil time.Time `json:"independent_non_auth_non_capacity_cooldown_until,omitempty"`
 }
-
-// UnmarshalJSON decodes the record. A snapshot that does not decode is dropped with a warning,
-// so one bad record cannot block the restore of every credential.
-func (r *CooldownStateRecord) UnmarshalJSON(data []byte) error {
-	type plain CooldownStateRecord
-	var record struct {
-		plain
-		Snapshot json.RawMessage `json:"snapshot"`
-	}
-	if err := json.Unmarshal(data, &record); err != nil {
-		return err
-	}
-	record.plain.Snapshot = nil
-	if len(record.Snapshot) > 0 && string(record.Snapshot) != "null" {
-		var snapshot QuotaSnapshot
-		if err := json.Unmarshal(record.Snapshot, &snapshot); err != nil {
-			log.WithFields(log.Fields{"auth_id": record.AuthID, "provider": record.Provider}).
-				Warnf("cooldown state: dropping quota snapshot that does not decode: %v", err)
-		} else {
-			record.plain.Snapshot = &snapshot
-		}
-	}
-	*r = CooldownStateRecord(record.plain)
-	return nil
-}
-
-// legacyQuotaObservation converts the raw quota signals of a record (one that
-// carries no saved snapshot) into one observation. Claude,
-// Codex, and xAI signals are canonical header names; a model-scoped record
-// passes its model so Claude's 7d_oi becomes a scoped window. Devin keys go
-// through devinLegacySignals. Legacy data is Source headers, so the first poll
-// overrides it.
-func legacyQuotaObservation(kind ProviderKind, record CooldownStateRecord) (QuotaObservation, bool) {
-	if len(record.Quota.Signals) == 0 || record.Quota.ObservedAt.IsZero() {
-		return QuotaObservation{}, false
-	}
-	headers := make(http.Header, len(record.Quota.Signals))
-	for key, value := range record.Quota.Signals {
-		headers.Set(key, value)
-	}
-	model := strings.TrimSpace(record.Model)
-	observedAt := record.Quota.ObservedAt
-	switch kind {
-	case ProviderClaude:
-		return claudeHeadersObservation(headers, model, observedAt)
-	case ProviderCodex:
-		return codexHeadersObservation(headers, model, observedAt)
-	case ProviderXAI:
-		obs, ok := xaiBillingHeadersObservation(headers, observedAt)
-		if !ok {
-			return QuotaObservation{}, false
-		}
-		obs.Source = SourceHeaders
-		obs.Sections = nil
-		for i := range obs.Windows {
-			obs.Windows[i].Source = SourceHeaders
-		}
-		return obs, true
-	case ProviderDevin:
-		obs, ok := devinLegacySignals(record.Quota.Signals, observedAt)
-		if !ok {
-			return QuotaObservation{}, false
-		}
-		obs.Sections = nil
-		return obs, true
-	default:
-		return QuotaObservation{}, false
-	}
-}
-
-// cooldownStateStatusObserved marks a record that carries only a quota snapshot
-// and no active cooldown. Saving snapshots lets quota-aware routing and the
-// management quota view keep their data across restarts instead of relearning
-// it from live traffic.
-const cooldownStateStatusObserved = "observed"
-
-// quotaObservationPersistInterval throttles observation saves: every upstream
-// response refreshes the observation, but disk writes happen at most this often.
-const quotaObservationPersistInterval = time.Minute
 
 // CooldownStateStore persists runtime cooldown state independently from auth tokens.
 type CooldownStateStore interface {

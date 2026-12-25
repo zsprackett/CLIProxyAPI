@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"sort"
 	"strconv"
 	"time"
 
@@ -198,4 +199,49 @@ func parseQuotaResetAt(resetAt, resetAfterSeconds string, observedAt time.Time) 
 		return observedAt.Add(time.Duration(seconds * float64(time.Second)))
 	}
 	return time.Time{}
+}
+
+// pickSoonestResetScheduled returns the matching entry that rankSoonestReset sorts first
+// for model. Entries are expected in ID order so ties resolve deterministically.
+func pickSoonestResetScheduled(entries []*scheduledAuth, model string, predicate func(*scheduledAuth) bool, now time.Time) *scheduledAuth {
+	var picked *scheduledAuth
+	var pickedRank soonestResetRank
+	for _, entry := range entries {
+		if entry == nil || entry.auth == nil {
+			continue
+		}
+		if predicate != nil && !predicate(entry) {
+			continue
+		}
+		rank := rankSoonestReset(entry.auth, model, now)
+		if picked == nil || rank.before(pickedRank) {
+			picked = entry
+			pickedRank = rank
+		}
+	}
+	return picked
+}
+
+// pickSoonestResetAcrossShards is pickSoonestResetScheduled over the ready entries
+// of every provider shard at priority, in ID order.
+func pickSoonestResetAcrossShards(shards []*modelScheduler, priority int, model string, predicate func(*scheduledAuth) bool, now time.Time) *scheduledAuth {
+	entries := make([]*scheduledAuth, 0)
+	for _, shard := range shards {
+		if shard == nil {
+			continue
+		}
+		if bucket := shard.readyByPriority[priority]; bucket != nil {
+			entries = append(entries, bucket.all.flat...)
+		}
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i] == nil || entries[i].auth == nil {
+			return false
+		}
+		if entries[j] == nil || entries[j].auth == nil {
+			return true
+		}
+		return entries[i].auth.ID < entries[j].auth.ID
+	})
+	return pickSoonestResetScheduled(entries, model, predicate, now)
 }

@@ -629,12 +629,7 @@ func (m *Manager) RestoreCooldownStates(ctx context.Context) error {
 			!auth.LastRefreshedAt.Equal(base.lastRefreshedAt)
 	}
 	for _, record := range records {
-		if m.restoreQuotaObservationLocked(record) {
-			if auth := m.auths[strings.TrimSpace(record.AuthID)]; auth != nil {
-				snapshotsByID[auth.ID] = auth.Clone()
-			}
-		}
-		if record.Status == cooldownStateStatusObserved {
+		if m.restoreQuotaRecordLocked(record, snapshotsByID) {
 			continue
 		}
 		if strings.TrimSpace(record.Model) == "" {
@@ -1852,18 +1847,8 @@ func dedupeStrings(values []string) []string {
 	return out
 }
 
-// ResetQuota clears quota/cooldown state for an auth and resumes registry routing.
-func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []string, error) {
-	return m.resetQuota(ctx, authID, nil, nil)
-}
-
-// resetQuota is ResetQuota with an optional guard and keep. The guard runs
-// under m.mu right after the auth is found, so a caller can check state and
-// clear it atomically. A guard that returns false leaves the auth untouched
-// and yields (nil, nil, nil). keep selects model cooldowns that survive the
-// reset: the model keeps its own layer, without any propagated credential
-// quota over it.
-func (m *Manager) resetQuota(ctx context.Context, authID string, guard func(*Auth) bool, keep modelCooldownKeeper) (*Auth, []string, error) {
+// resetQuota clears quota/cooldown state for an auth and resumes registry routing.
+func (m *Manager) resetQuota(ctx context.Context, authID string, scope quotaResetScope) (*Auth, []string, error) {
 	if m == nil {
 		return nil, nil, nil
 	}
@@ -1882,11 +1867,7 @@ func (m *Manager) resetQuota(ctx context.Context, authID string, guard func(*Aut
 	defer releaseMutation()
 	m.mu.Lock()
 	auth, ok := m.auths[authID]
-	if !ok || auth == nil {
-		m.mu.Unlock()
-		return nil, nil, nil
-	}
-	if guard != nil && !guard(auth) {
+	if !ok || auth == nil || !scope.allows(auth) {
 		m.mu.Unlock()
 		return nil, nil, nil
 	}
@@ -1897,24 +1878,9 @@ func (m *Manager) resetQuota(ctx context.Context, authID string, guard func(*Aut
 		cooldownRecordsBefore = m.cooldownStateRecordsForAuthLocked(auth, now)
 	}
 
-	kept := make(map[string]*ModelState)
-	if keep != nil {
-		for modelKey, state := range auth.ModelStates {
-			if own := ownModelCooldownLayer(state); own != nil && keep(auth, modelKey, own) {
-				kept[modelKey] = own.cloneShallow()
-			}
-		}
-	}
-
+	kept := scope.keptModelCooldowns(auth)
 	ResetCredentialQuota(auth, nil, now)
-	if len(kept) > 0 {
-		for modelKey, own := range kept {
-			own.credentialQuotaPropagated = false
-			own.UpdatedAt = now
-			auth.ModelStates[modelKey] = own
-		}
-		updateAggregatedAvailability(auth, now)
-	}
+	kept.putBack(auth, now)
 	if resetSeq := m.currentExecutionSeq(); resetSeq > 0 {
 		if resetSeq > auth.quotaResetSeq {
 			auth.quotaResetSeq = resetSeq
@@ -2026,39 +1992,6 @@ func (m *Manager) persistCooldownStatesToLocked(ctx context.Context, store Coold
 	return ctx.Err() == nil
 }
 
-// observationSaveDueLocked reports whether an observation made at now may be saved
-// immediately, and records the save when it may. Otherwise it schedules one trailing
-// save for when the interval since the last save ends, so the last observation of a
-// burst is not lost. At most one trailing save is pending. Caller holds m.mu.
-func (m *Manager) observationSaveDueLocked(now time.Time) bool {
-	if m.cooldownStore == nil {
-		return false
-	}
-	elapsed := max(now.Sub(m.observationPersistedAt), 0)
-	if elapsed >= quotaObservationPersistInterval {
-		m.observationPersistedAt = now
-		return true
-	}
-	if !m.observationSavePending {
-		m.observationSavePending = true
-		after := m.afterFunc
-		if after == nil {
-			after = func(d time.Duration, f func()) { time.AfterFunc(d, f) }
-		}
-		after(quotaObservationPersistInterval-elapsed, m.saveThrottledObservation)
-	}
-	return false
-}
-
-// saveThrottledObservation is the trailing save scheduled by observationSaveDueLocked.
-func (m *Manager) saveThrottledObservation() {
-	m.mu.Lock()
-	m.observationSavePending = false
-	m.observationPersistedAt = time.Now()
-	m.mu.Unlock()
-	m.persistCooldownStates(context.Background())
-}
-
 func (m *Manager) cooldownStateRecordsSnapshot() []CooldownStateRecord {
 	now := time.Now()
 	records := make([]CooldownStateRecord, 0)
@@ -2083,65 +2016,6 @@ func (m *Manager) cooldownStateRecordsSnapshot() []CooldownStateRecord {
 
 func (m *Manager) cooldownStateRecordsForAuthLocked(auth *Auth, now time.Time) []CooldownStateRecord {
 	return CredentialCooldowns(auth, now, m.cooldownDisabledForAuth(auth))
-}
-
-// withQuotaObservations attaches the credential's quota snapshot to the
-// auth-level record, adding an observation-only record where no cooldown
-// exists. Change detection does not use this, so a snapshot alone never
-// triggers a save outside the MarkResult throttle.
-func withQuotaObservations(auth *Auth, records []CooldownStateRecord) []CooldownStateRecord {
-	if auth == nil || auth.ID == "" || auth.Disabled || auth.Status == StatusDisabled {
-		return records
-	}
-	snapshot := auth.QuotaSnapshot.Clone()
-	if snapshot.Provider == "" || snapshot.UpdatedAt.IsZero() {
-		return records
-	}
-	for i := range records {
-		if records[i].Model == "" {
-			records[i].Snapshot = &snapshot
-			return records
-		}
-	}
-	records = append(records, CooldownStateRecord{
-		Provider:  strings.TrimSpace(auth.Provider),
-		AuthID:    auth.ID,
-		AuthFile:  cooldownAuthFile(auth),
-		Status:    cooldownStateStatusObserved,
-		Snapshot:  &snapshot,
-		UpdatedAt: auth.UpdatedAt,
-	})
-	sort.Slice(records, func(i, j int) bool {
-		return records[i].Model < records[j].Model
-	})
-	return records
-}
-
-// restoreQuotaObservationLocked merges a saved snapshot into the auth. Per
-// window the newest observation wins, so a live response after startup is
-// kept, whatever the age of the saved windows. A legacy record that still
-// carries quota.signals is converted once through the header parsers.
-func (m *Manager) restoreQuotaObservationLocked(record CooldownStateRecord) bool {
-	auth := m.auths[strings.TrimSpace(record.AuthID)]
-	if auth == nil || auth.Disabled || auth.Status == StatusDisabled {
-		return false
-	}
-	kind, ok := providerKindOf(auth.Provider)
-	if !ok {
-		return false
-	}
-	if record.Snapshot != nil && strings.TrimSpace(record.Model) == "" {
-		saved := record.Snapshot.Clone()
-		if saved.Provider != kind {
-			return false
-		}
-		return auth.QuotaSnapshot.merge(saved)
-	}
-	obs, ok := legacyQuotaObservation(kind, record)
-	if !ok {
-		return false
-	}
-	return auth.QuotaSnapshot.apply(obs)
 }
 
 func cooldownStateRecordsEqual(a, b []CooldownStateRecord) bool {
@@ -2621,9 +2495,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		if trackCooldownState {
 			cooldownRecordsAfter := m.cooldownStateRecordsForAuthLocked(auth, now)
 			cooldownStateChanged = !cooldownStateRecordsEqual(cooldownRecordsBefore, cooldownRecordsAfter)
-			if cooldownStateChanged || (effect.quotaObserved && m.observationSaveDueLocked(now)) {
-				cooldownStateChanged = true
-			}
+			cooldownStateChanged = cooldownStateChanged || (effect.quotaObserved && m.observationSaveDueLocked(now))
 		}
 	}
 	m.mu.Unlock()
@@ -2675,15 +2547,16 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 }
 
 type credentialResultEffect struct {
-	stale bool
-	// quotaObserved reports that the response headers changed QuotaSnapshot.
-	quotaObserved               bool
+	stale                       bool
 	recheckRefresh              bool
 	scheduleUnauthorizedRefresh bool
 	terminalAntigravityGrant    bool
 	releasedCredentialQuota     bool
 	appliedVerification         bool
 	credentialScope             bool
+
+	// quotaObserved reports that the response headers changed QuotaSnapshot.
+	quotaObserved bool
 }
 
 func preserveModelStateRecoveryWatermarks(dst, src *ModelState) {

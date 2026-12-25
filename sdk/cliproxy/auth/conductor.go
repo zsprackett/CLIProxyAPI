@@ -249,29 +249,22 @@ type resultPolicyHolder struct {
 
 // Manager orchestrates auth lifecycle, selection, execution, and persistence.
 type Manager struct {
+	quotaObservationState
+
 	lazyAntigravityCatalog    func(context.Context, string)
 	inFlightTracker           *inFlightTracker
 	store                     Store
 	cooldownStore             CooldownStateStore
 	pendingCooldownStateStore CooldownStateStore
-	// observationPersistedAt throttles saving passive quota observations; guarded by mu.
-	observationPersistedAt time.Time
-	// observationSavePending is true while a trailing save of a throttled observation is
-	// scheduled; guarded by mu.
-	observationSavePending bool
-	// afterFunc schedules the trailing observation save; tests replace it.
-	afterFunc func(time.Duration, func())
-	// quotaPoll is the poll bookkeeping shared by the background loop and PollQuotaNow.
-	quotaPoll         quotaPollState
-	executors         map[string]ProviderExecutor
-	executorRevisions map[string]uint64
-	selector          Selector
-	hook              *hookChain
-	resultPolicy      atomic.Pointer[resultPolicyHolder]
-	mu                sync.RWMutex
-	selectorMu        sync.Mutex
-	configCooldownMu  sync.Mutex
-	syncSchedulerMu   sync.Mutex
+	executors                 map[string]ProviderExecutor
+	executorRevisions         map[string]uint64
+	selector                  Selector
+	hook                      *hookChain
+	resultPolicy              atomic.Pointer[resultPolicyHolder]
+	mu                        sync.RWMutex
+	selectorMu                sync.Mutex
+	configCooldownMu          sync.Mutex
+	syncSchedulerMu           sync.Mutex
 	// executionSeq stamps upstream dispatches with a monotonic sequence used
 	// to reject cooldown clears from executions dispatched before the cooldown.
 	executionSeq                atomic.Uint64
