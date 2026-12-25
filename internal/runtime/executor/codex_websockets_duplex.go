@@ -1014,6 +1014,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				if !establishing {
 					reporter = helps.NewExecutorUsageReporter(followupCtx, e, req.Model, auth)
 					reporter.CapturePrompt(current.clientBody, current.to.String())
+					reporter.Upstream.ObserveWebsocket(initial.wsURL)
 					reporter.SetCodexWebsocketMetadata(current.clientBody)
 					if automatic {
 						effortUpdate = reporter.InheritCodexEffort(sess.parentEffort(parent))
@@ -1106,6 +1107,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					eventPrepared, pending = pending[0], pending[1:]
 					eventReporter = helps.NewExecutorUsageReporter(followupCtx, e, req.Model, auth)
 					eventReporter.CapturePrompt(eventPrepared.clientBody, eventPrepared.to.String())
+					eventReporter.Upstream.ObserveWebsocket(initial.wsURL)
 					eventReporter.SetCodexWebsocketMetadata(eventPrepared.clientBody)
 					sess.inheritEffort(eventReporter, eventPrepared.clientBody)
 					terminalDeliveryPending = true
